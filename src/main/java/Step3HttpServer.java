@@ -1,0 +1,116 @@
+import java.io.BufferedInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.io.*;
+import java.util.*;
+
+public class Step3HttpServer {
+    public static void main(String[]args) throws Exception{
+        try(ServerSocket server = new ServerSocket(8080);
+            var pool = Executors.newVirtualThreadPerTaskExecutor()){
+            System.out.println("Step3 http listening on 8080");
+            while(true){
+                Socket s = server.accept();
+                pool.submit(()->{
+                    try(s){ handle(s);}
+                    catch (IOException e){}
+                });
+            }
+        }
+    }
+    static void handle(Socket s) throws IOException{
+        s.setSoTimeout(5000);
+        InputStream in = new BufferedInputStream(s.getInputStream());
+        OutputStream out = s.getOutputStream();
+        try{
+            while(true){
+                String requestLine = readLine(in);
+                if(requestLine == null) return; // client closed
+                if(requestLine.isEmpty()) continue; // tolerate stray blank lines
+
+                String[] parts = requestLine.split(" ");
+                if(parts.length != 3){
+                    respond(out,400,"Bad Request",bytes("bad request\n"),false);
+                    return;
+                }
+                String method = parts[0], path = parts[1], version = parts[2];
+                // making a lookup table for the headers
+                Map<String, String> headers = new HashMap<>();
+                String line;
+                while((line = readLine(in)) != null && !line.isEmpty()){
+                    int colon = line.indexOf(':');
+                    if(colon > 0)
+                        headers.put(line.substring(0,colon).trim().toLowerCase(Locale.ROOT),line.substring(colon+1).trim());
+                }
+                if(line == null) return;
+                int length = 0;
+                try{ length = Integer.parseInt(headers.getOrDefault("content-length", "0"));}
+                catch(NumberFormatException e){
+                    respond(out,400,"Bad Request",bytes("bad length\n"),false);
+                    return;
+                }
+                if (length < 0 || length > 1_000_000) {
+                    respond(out, 400, "Bad Request", bytes("bad length\n"), false);
+                    return;
+                }
+                byte[] body = length == 0 ? new byte[0] : in.readNBytes(length);
+                if(body.length < length) return;
+                // routing , responding and the helpers
+                String conn = headers.getOrDefault("connection", "");
+                boolean keepAlive = version.equals("HTTP/1.1") ? !conn.equalsIgnoreCase("close") : conn.equalsIgnoreCase("keep-alive");
+                int status;
+                String reason; byte[] resp;
+                switch (path){
+                    case "/" -> {status = 200; reason = "OK"; resp = bytes("hello\n");}
+                    case "/health" -> {status = 200; reason = "OK"; resp = bytes("ok\n");}
+                    case "/slow" -> {sleep(); status = 200; reason = "0K"; resp = bytes("slow hello\n");}
+                    case "/echo" -> {
+                        if(method.equals("POST")) {status = 200; reason = "OK"; resp = body;}
+                        else{ status = 405; reason = "Method Not Allowed"; resp = bytes("use POST\n");}
+                        }
+                    default -> {status = 404; reason = "Not Found"; resp = bytes("no such path\n");}
+                    }
+                    respond(out,status,reason,resp,keepAlive);
+                if(!keepAlive) return;
+                }
+            }catch (SocketTimeoutException idle){
+            // no request for 5s: just close the connection
+        }
+    }
+
+    private static void respond(OutputStream out, int status, String reason, byte[] body, boolean keepAlive) throws IOException{
+        String head = "HTTP/1.1 " + status + " " + reason + "\r\n"
+                + "Content-Length: " + body.length + "\r\n"
+                + "Connection: " + (keepAlive ? "keep-alive" : "close") + "\r\n"
+                + "\r\n";
+        out.write(head.getBytes(StandardCharsets.UTF_8));
+        out.write(body);
+        out.flush();
+    }
+
+    private static String readLine(InputStream in) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        int b;
+        while((b = in.read()) != -1){
+            if(b == '\n') break;
+            buf.write(b);
+        }
+        if(b == -1 && buf.size() == 0) return null;
+        String s = buf.toString(StandardCharsets.UTF_8);
+        return s.endsWith("\r") ? s.substring(0,s.length()-1) : s;
+    }
+    static byte[] bytes(String s) {
+        return s.getBytes(StandardCharsets.UTF_8);
+    }
+    static void sleep(){
+        try { Thread.sleep(200); }
+        catch (InterruptedException e){}
+    }
+}

@@ -19,8 +19,14 @@ public class Step3HttpServer {
             while(true){
                 Socket s = server.accept();
                 pool.submit(()->{
-                    try(s){ handle(s);}
-                    catch (IOException e){}
+                    try (s) {
+                        try {
+                            handle(s);
+                        } catch (RuntimeException e) {
+                            e.printStackTrace();
+                            respond(s.getOutputStream(), 500, "Internal Server Error", bytes("server error\n"), false);
+                        }
+                    } catch (IOException e) { }
                 });
             }
         }
@@ -71,6 +77,7 @@ public class Step3HttpServer {
                     case "/" -> {status = 200; reason = "OK"; resp = bytes("hello\n");}
                     case "/health" -> {status = 200; reason = "OK"; resp = bytes("ok\n");}
                     case "/slow" -> {sleep(); status = 200; reason = "0K"; resp = bytes("slow hello\n");}
+                    case "/crash" -> throw new RuntimeException("boom");
                     case "/echo" -> {
                         if(method.equals("POST")) {status = 200; reason = "OK"; resp = body;}
                         else{ status = 405; reason = "Method Not Allowed"; resp = bytes("use POST\n");}

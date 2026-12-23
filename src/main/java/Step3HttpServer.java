@@ -107,6 +107,7 @@ public class Step3HttpServer {
         int b;
         while((b = in.read()) != -1){
             if(b == '\n') break;
+            if(buf.size() >= 8192) throw new IOException("line too long");
             buf.write(b);
         }
         if(b == -1 && buf.size() == 0) return null;

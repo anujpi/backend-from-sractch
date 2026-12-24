@@ -33,6 +33,7 @@ private static String readLine(InputStream in) throws IOException {
     int b;                                                     // 2
     while((b = in.read()) != -1){                              // 3
         if(b == '\n') break;                                   // 4
+        if(buf.size() >= 8192) throw new IOException("line too long");   // limit
         buf.write(b);                                          // 5
     }
     if(b == -1 && buf.size() == 0) return null;                // 6
@@ -49,6 +50,16 @@ private static String readLine(InputStream in) throws IOException {
 6. The client closed and we had collected nothing, so there is no line. Return `null`.
 7. Turn the collected bytes into text.
 8. The line ended with `\r\n`. We stopped at `\n`, so a `\r` is still at the end. Cut it off.
+
+### Why the 8192 limit
+
+The loop stops at `\n`, but the **client** decides when to send `\n`. A bad client sends `aaaaaa...` forever,
+and `buf` grows until the memory is full. The 5 s timeout doesn't help, because it only fires on silence.
+
+So after 8192 bytes (8 KB) without a `\n`, we throw. The `IOException` leaves `readLine` and `handle`, and the outer `try (s)` closes the socket.
+The check is inside the loop because after the loop is too late: everything would already be in memory.
+
+**Proof:** `Flood.java` sends up to 200 MB with no `\n`. Before the limit, the server took all of it. Now `Flood` gets a `SocketException`, and `/health` still answers.
 
 ### What `-1` means
 
@@ -170,10 +181,27 @@ if(parts.length != 3) { 400; return; }
 Without the length check, a client sending just `hello` would make `parts[1]` crash.
 **Rule: never trust what the client sends.**
 
+### Query string
+
+```java
+int q = path.indexOf('?');
+if(q >= 0) path = path.substring(0,q);      // "/health?x=1" -> "/health"
+```
+
+The path says *which page*, and the part after `?` gives extra details. `switch` needs an exact match, so `/health?x=1` used to give 404.
+
+- **`indexOf`** gives the position of the first `?`, or `-1` if there is none.
+- **`if(q >= 0)`**: without it, a plain `/health` would call `substring(0, -1)`, which throws, and the client would get a 500.
+- For now we throw the query away. The wallet will read it for `/transactions?page=2`.
+
+**Proof:** `/health?x=1` and `/health?` give 200, and `/nope?x=1` still gives 404.
+
 ### Headers
 
 ```java
+int count = 0;
 while((line = readLine(in)) != null && !line.isEmpty()){
+    if(++count > 100) { 431; return; }
     int colon = line.indexOf(':');
     if(colon > 0) headers.put(name in lower case, value);
 }
@@ -183,6 +211,36 @@ if(line == null) return;
 - The loop stops for two reasons: `""` (headers finished, good) or `null` (client left halfway, bad). The `if` after the loop tells them apart.
 - **`toLowerCase`**: `Content-Length` and `content-length` are the same header in HTTP, so we store one form.
 - **`Locale.ROOT`**: lower-case the same way on every computer. In Turkish, `I` becomes `ı`, which would break the lookup.
+
+**Why the limit of 100?** The 8192 limit is for *one line*. It doesn't limit *how many lines* there are.
+The client decides when to send the empty line, so a bad client can keep sending short headers and the map grows until the memory is full.
+All clients share that memory, so one bad client can break the server for everyone.
+
+- **`++count > 100`**: add 1, then compare. Headers 1 to 100 are fine, the 101st is refused.
+- **Before `put`**, so the extra header is never saved.
+- **`count = 0` is inside `while(true)`**, so every request on a keep-alive connection starts from 0 again.
+- **Why not `headers.size()`?** If the client sends the *same* name a million times, the map keeps only one entry, so `size()` stays at 1. The client could keep us busy forever. `count` counts lines, not entries.
+
+**Proof:** `HeaderFlood.java` sends `N` headers. Before: 1,000,000 headers got `200 OK`. Now: 100 gives 200, 101 gives 431, and 1,000,000 gives a `SocketException` or `null`.
+
+**Why not 431 with 1,000,000?** The server refuses at header 101 and closes, but the client is still sending. Closing while data is still arriving makes TCP cut the connection, and the 431 can be lost with it. `null` means the same thing as in our own `readLine`: the connection closed and there was nothing to read. Either way, the server protected itself.
+
+### Chunked bodies: refused
+
+```java
+if(headers.containsKey("transfer-encoding")) { 501; return; }
+```
+
+A client that doesn't know the body size yet can send it in small boxes (chunks), each with its own size, and **no `Content-Length`**.
+Our code reads a missing `Content-Length` as 0, so it used to answer `200 OK` and lose the body. With keep-alive, it then read the body bytes as the *next request*.
+
+We don't open the boxes, so we say so: 501 means "I haven't built that". A clear "no" is better than a wrong "OK".
+
+- **After the header loop**, because only then do we have all the headers.
+- **Before the `Content-Length` code**, because that code would decide the body is empty.
+- **We close the connection**, so the leftover body bytes are never read as a request.
+
+**Proof:** `curl.exe -i -H "Transfer-Encoding: chunked" -d "hi" http://localhost:8080/echo` gave 200 with no `hi`. Now it gives 501, and a normal POST still echoes `hi`.
 
 ### Body
 
@@ -247,7 +305,9 @@ hello\n                     <- body
 | 400 | I can't understand your request | Client |
 | 404 | No such path | Client |
 | 405 | Path exists, wrong method | Client |
+| 431 | Too many headers | Client |
 | 500 | My code broke | Server |
+| 501 | I haven't built that | Server |
 
 ---
 
@@ -338,16 +398,35 @@ This comes back later with Postgres, where a **transaction** makes the pair safe
 
 In `Step3HttpServer` right now:
 
-- [ ] **A line that never ends.** `readLine` has no limit, so a client that never sends `\n` can fill the memory. Fix: stop after 8192 bytes. *(current lesson)*
-- [ ] **Too many headers.** Short lines, but millions of them. Fix: max 100, then 431.
-- [ ] **Query strings.** `/health?x=1` gives 404, because we compare the whole path.
-- [ ] **Chunked bodies.** A body sent without `Content-Length` is not understood. Fix: answer 501.
-- [ ] **Slow drip.** One byte every 4 s never triggers the 5 s timeout, because each read is short enough.
+- [x] **A line that never ends.** Stopped after 8192 bytes. See section 1.
+- [x] **Too many headers.** Refused after 100 with a 431. See "Headers" in section 2.
+- [x] **Query strings.** Cut off before routing. See "Query string" in section 2.
+- [x] **Chunked bodies.** Refused with a 501. See "Chunked bodies" in section 2.
+- [ ] **Slow drip, headers.** *(current lesson)* One byte every 4 s never triggers the 5 s timeout, because the timeout starts again on every read. Fix: a deadline for the whole request.
+- [ ] **Slow drip, body.** The same trick works while we read the body with `readNBytes`.
 - [ ] **Too many clients at once.** Virtual threads removed the limit of 50 and nothing replaced it. Fix: 503.
 - [ ] **Clean shutdown.** Stopping the server cuts off requests that are halfway done.
 - [ ] Small typo: `/slow` sends `0K` with a zero, not `OK`.
 
-After that: NIO → Java's own `HttpServer` → wallet API → Postgres → Hibernate and Spring Boot.
+### The plan: a wallet on our own server
+
+The end project is a wallet backend (accounts, transfers, history) running on **our own HTTP server**, not on Spring.
+
+1. Finish the list above.
+2. Wallet API on our server, kept in memory.
+3. Postgres, so money survives a restart.
+4. HTTPS: the same server, with the connection encrypted by TLS.
+5. NIO: rebuild the server's core so one thread looks after many connections, and compare it with virtual threads.
+6. AOP by hand: add logging and timing around wallet methods with a Java proxy, the way Spring does it.
+7. System design: caching, rate limiting, bloom filters and more, each added to the wallet.
+
+---
+
+### If you see `BindException: Address already in use`
+
+Only one program can listen on a port at a time. This error means something is already on 8080, usually your own old server.
+Stop the old one first (red square in IntelliJ), then start the new one.
+Until you do, your tests talk to the **old** code.
 
 ---
 

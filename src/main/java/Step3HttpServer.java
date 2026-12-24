@@ -47,15 +47,21 @@ public class Step3HttpServer {
                     return;
                 }
                 String method = parts[0], path = parts[1], version = parts[2];
+                // for query strings
+                int q = path.indexOf('?');
+                if(q >= 0) path = path.substring(0,q);
                 // making a lookup table for the headers
                 Map<String, String> headers = new HashMap<>();
                 String line;
+                int count = 0;
                 while((line = readLine(in)) != null && !line.isEmpty()){
+                    if(++count > 100) { respond(out,431,"Request Header Fields Too Large",bytes("too many headers\n"),false); return ;}
                     int colon = line.indexOf(':');
                     if(colon > 0)
                         headers.put(line.substring(0,colon).trim().toLowerCase(Locale.ROOT),line.substring(colon+1).trim());
                 }
                 if(line == null) return;
+                if(headers.containsKey("transfer-encoding")){respond(out,501,"Not Implemented",bytes("chunked not supported\n"),false); return ;}
                 int length = 0;
                 try{ length = Integer.parseInt(headers.getOrDefault("content-length", "0"));}
                 catch(NumberFormatException e){

@@ -4,7 +4,7 @@ import java.util.Arrays;
 
 public class Flood {
     static void main() throws Exception{
-        try(Socket s = new Socket("localhost",8080)){
+        try(Socket s = new Socket("localhost",8081)){
             OutputStream out = s.getOutputStream();
             byte[] chunk = new byte[1_000_000];
             Arrays.fill(chunk, (byte) 'a');

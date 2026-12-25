@@ -13,9 +13,9 @@ import java.util.*;
 
 public class Step3HttpServer {
     public static void main(String[]args) throws Exception{
-        try(ServerSocket server = new ServerSocket(8080);
+        try(ServerSocket server = new ServerSocket(8081);
             var pool = Executors.newVirtualThreadPerTaskExecutor()){
-            System.out.println("Step3 http listening on 8080");
+            System.out.println("Step3 http listening on 8081");
             while(true){
                 Socket s = server.accept();
                 pool.submit(()->{
@@ -37,7 +37,8 @@ public class Step3HttpServer {
         OutputStream out = s.getOutputStream();
         try{
             while(true){
-                String requestLine = readLine(in);
+                long deadline = System.nanoTime() + 10_000_000_000L;
+                String requestLine = readLine(in,deadline);
                 if(requestLine == null) return; // client closed
                 if(requestLine.isEmpty()) continue; // tolerate stray blank lines
 
@@ -54,7 +55,7 @@ public class Step3HttpServer {
                 Map<String, String> headers = new HashMap<>();
                 String line;
                 int count = 0;
-                while((line = readLine(in)) != null && !line.isEmpty()){
+                while((line = readLine(in,deadline)) != null && !line.isEmpty()){
                     if(++count > 100) { respond(out,431,"Request Header Fields Too Large",bytes("too many headers\n"),false); return ;}
                     int colon = line.indexOf(':');
                     if(colon > 0)
@@ -108,11 +109,12 @@ public class Step3HttpServer {
         out.flush();
     }
 
-    private static String readLine(InputStream in) throws IOException {
+    private static String readLine(InputStream in,long deadline) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream();
         int b;
         while((b = in.read()) != -1){
             if(b == '\n') break;
+            if(System.nanoTime() - deadline > 0) throw new SocketTimeoutException("request too slow");
             if(buf.size() >= 8192) throw new IOException("line too long");
             buf.write(b);
         }

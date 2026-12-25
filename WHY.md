@@ -124,7 +124,7 @@ while(true){
 }
 ```
 
-- **`ServerSocket`** is the front door on port 8080. It only accepts connections.
+- **`ServerSocket`** is the front door on port 8081. It only accepts connections.
 - **`Socket`** is one connection with one client. You read the request from it and write the response back into it. That is how the response finds its way to the right client.
 - **`accept()`** waits until someone connects.
 - **`pool.submit`** gives the client to its own virtual thread, so the loop goes straight back to `accept()`. Without it, one slow client would make everyone wait.
@@ -166,12 +166,29 @@ InputStream in = new BufferedInputStream(s.getInputStream());
 ### `while(true)`: keep-alive
 
 One connection can carry many requests. Opening a new TCP connection for each one costs time, so HTTP/1.1 keeps it open by default.
-Each trip around the loop is one request. The loop ends when the client closes, asks for `Connection: close`, goes silent for 5 s, or sends something broken.
+Each trip around the loop is one request. The loop ends when the client closes, asks for `Connection: close`, goes silent for 5 s, takes more than 10 s to send its headers, or sends something broken.
+
+### The 10-second deadline
+
+```java
+long deadline = System.nanoTime() + 10_000_000_000L;      // at the top of while(true)
+...
+if(System.nanoTime() - deadline > 0) throw new SocketTimeoutException("request too slow");   // in readLine
+```
+
+`setSoTimeout(5000)` limits **one read**, and it starts again whenever a byte arrives. A client that sends one byte every 4 s never triggers it, and can hold the connection for hours. This attack is called **slowloris**.
+
+The deadline is one fixed moment, and new bytes don't move it. The timeout asks "are you silent?", the deadline asks "are you taking too long?". We need both.
+
+- **Inside `while(true)`**, so every request on a keep-alive connection gets a fresh 10 s.
+- **`SocketTimeoutException`** is already caught at the end of `handle`, so the connection just closes.
+
+**Proof:** `Drip.java` sends one byte a second and never finishes its header. Before: still connected after 30 s. Now: cut off after 11 s (tested on ports 8081, 9090 and 18094, see "If port 8080 behaves strangely").
 
 ### Request line
 
 ```java
-String requestLine = readLine(in);          // "GET /health HTTP/1.1"
+String requestLine = readLine(in, deadline); // "GET /health HTTP/1.1"
 if(requestLine == null) return;             // client closed
 if(requestLine.isEmpty()) continue;         // stray blank line, try again
 String[] parts = requestLine.split(" ");    // method, path, version
@@ -240,7 +257,7 @@ We don't open the boxes, so we say so: 501 means "I haven't built that". A clear
 - **Before the `Content-Length` code**, because that code would decide the body is empty.
 - **We close the connection**, so the leftover body bytes are never read as a request.
 
-**Proof:** `curl.exe -i -H "Transfer-Encoding: chunked" -d "hi" http://localhost:8080/echo` gave 200 with no `hi`. Now it gives 501, and a normal POST still echoes `hi`.
+**Proof:** `curl.exe -i -H "Transfer-Encoding: chunked" -d "hi" http://localhost:8081/echo` gave 200 with no `hi`. Now it gives 501, and a normal POST still echoes `hi`.
 
 ### Body
 
@@ -402,8 +419,8 @@ In `Step3HttpServer` right now:
 - [x] **Too many headers.** Refused after 100 with a 431. See "Headers" in section 2.
 - [x] **Query strings.** Cut off before routing. See "Query string" in section 2.
 - [x] **Chunked bodies.** Refused with a 501. See "Chunked bodies" in section 2.
-- [ ] **Slow drip, headers.** *(current lesson)* One byte every 4 s never triggers the 5 s timeout, because the timeout starts again on every read. Fix: a deadline for the whole request.
-- [ ] **Slow drip, body.** The same trick works while we read the body with `readNBytes`.
+- [x] **Slow drip, headers.** Cut off after 10 s. See "The 10-second deadline" in section 2.
+- [ ] **Slow drip, body.** *(current lesson)* The deadline is checked inside `readLine`, but the body is read by `in.readNBytes`, which never looks at it. **Seen:** a client sending one body byte a second was still connected after 24 s. Fix: our own `readBody` that checks the deadline.
 - [ ] **Too many clients at once.** Virtual threads removed the limit of 50 and nothing replaced it. Fix: 503.
 - [ ] **Clean shutdown.** Stopping the server cuts off requests that are halfway done.
 - [ ] Small typo: `/slow` sends `0K` with a zero, not `OK`.
@@ -424,9 +441,15 @@ The end project is a wallet backend (accounts, transfers, history) running on **
 
 ### If you see `BindException: Address already in use`
 
-Only one program can listen on a port at a time. This error means something is already on 8080, usually your own old server.
+Only one program can listen on a port at a time. This error means something is already on its port, usually your own old server.
 Stop the old one first (red square in IntelliJ), then start the new one.
 Until you do, your tests talk to the **old** code.
+
+### If port 8080 behaves strangely
+
+On this computer, some program sits between the client and port 8080 (8888 too). The client talks to that program, and it talks to our server.
+So when our server hangs up, the client may not notice: `Drip` keeps printing, and `HeaderFlood` prints `null`. The same code on 8081 behaves as expected.
+Probably the antivirus, since 8080 and 8888 are common web ports, but we haven't proved which program it is. Use 8081 for these tests.
 
 ---
 
